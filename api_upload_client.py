@@ -3,51 +3,60 @@
 """
 Protein Diffraction Image Server – API upload client
 =====================================================
-Automates dataset submission using the REST API with zstd compression.
+Automates dataset submission using the REST API.
+
+This client prefers zstd (.tar.zst) compression when the optional
+`zstandard` Python package is installed. If zstandard is not available
+the client falls back to creating a bzip2-compressed tar archive
+(.tar.bz2).
 
 Workflow
 --------
 1. Authenticate  → obtain a persistent auth token
 2. (optional) Browse available synchrotrons/beamlines
-3. Compress your raw data directory with zstd
+3. Compress your raw data directory (zstd if available, otherwise bz2)
 4. Upload the compressed archive
 5. Confirm / submit with metadata (PDB code, title, authors, equipment)
 6. Poll for processing status
 
 Requirements
 ------------
-    pip install requests zstandard
+    pip install requests
+
+Optional
+--------
+    pip install zstandard  # for better compression and smaller uploads
 
 Usage examples
 --------------
 # Full automated submission
-python api_upload_client.py \\
-    --server https://proteindiffraction.org \\
-    --email mytest@test.com --password test1234 \\
-    --path ./my_raw_data/ \\
-    --pdb 1ABC \\
-    --title "High-resolution structure of protein X" \\
-    --authors "Smith J., Doe A." \\
+python api_upload_client.py \
+    --server https://proteindiffraction.org \
+    --email mytest@test.com --password test1234 \
+    --path ./my_raw_data/ \
+    --pdb 1ABC \
+    --title "High-resolution structure of protein X" \
+    --authors "Smith J., Doe A." \
     --equipment-other "Rigaku MicroMax-007 home source"
      submit
 
 # If you're submitting the PDB then "title", "authors" and "equipment-other" are optional.
 
 # List your submissions
-python api_upload_client.py \\
-    --server https://proteindiffraction.org \\
+python api_upload_client.py \
+    --server https://proteindiffraction.org \
     --email mytest@test.com --password test1234
     list
 
 # Check status of one submission  (--token can go before OR after the subcommand)
-python api_upload_client.py --server https://proteindiffraction.org \\
-    --email mytest@test.com --password test1234 \\
+python api_upload_client.py --server https://proteindiffraction.org \
+    --email mytest@test.com --password test1234 \
     --token <upload-token>
     status
 
 # List available beamlines/synchrotrons
-python api_upload_client.py \\
-    --server https://proteindiffraction.org \\
+python api_upload_client.py \
+    --server https://proteindiffraction.org \
     --email mytest@test.com --password test1234
     equipment
 """
@@ -68,8 +77,10 @@ except ImportError:
 
 try:
     import zstandard
+    _HAVE_ZSTD = True
 except ImportError:
-    sys.exit("zstandard is required: pip install zstandard")
+    zstandard = None
+    _HAVE_ZSTD = False
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -245,31 +256,60 @@ class ProteinDiffractionClient:
 # Compression helpers
 # ──────────────────────────────────────────────────────────────────────────────
 
-def compress_directory_zstd(src_path: str, dest_path: str | None = None,
-                             level: int = 3) -> str:
+def compress_directory(src_path: str, dest_path: str | None = None,
+                       level: int = 3, format: str = 'auto') -> str:
     """
-    Create a zstd-compressed tar archive of *src_path*.
+    Create a compressed tar archive of *src_path*.
+
+    If the optional zstandard module is installed this creates a `.tar.zst`
+    archive using zstd. Otherwise it falls back to a bzip2-compressed
+    `.tar.bz2` archive.
 
     Parameters
     ----------
     src_path   : directory or file to compress
-    dest_path  : output path (default: <src_path>.tar.zst in the same parent dir)
-    level      : zstd compression level 1–22 (default 3 = fast)
+    dest_path  : output path (default: <src_path>.tar.zst or .tar.bz2 in same parent dir)
+    level      : compression level (zstd: 1–22, bz2: 1–9). Default 3.
 
     Returns the path of the created archive.
     """
     src_path = os.path.abspath(src_path)
+    base = os.path.basename(src_path.rstrip('/'))
     if dest_path is None:
-        base = os.path.basename(src_path.rstrip('/'))
-        dest_path = os.path.join(os.path.dirname(src_path), f'{base}.tar.zst')
+        if format == 'zst':
+            ext = '.tar.zst'
+        elif format == 'bz2':
+            ext = '.tar.bz2'
+        else:
+            ext = '.tar.zst' if _HAVE_ZSTD else '.tar.bz2'
+        dest_path = os.path.join(os.path.dirname(src_path), f'{base}{ext}')
 
     print(f'[compress] {src_path} → {dest_path} (level={level})')
-    cctx = zstandard.ZstdCompressor(level=level)
 
-    with open(dest_path, 'wb') as fh_out:
-        with cctx.stream_writer(fh_out) as compressor:
-            with tarfile.open(fileobj=compressor, mode='w|') as tar:
-                tar.add(src_path, arcname=os.path.basename(src_path.rstrip('/')))
+    # Decide which format to use
+    use_zstd = False
+    if format == 'zst':
+        if not _HAVE_ZSTD:
+            raise RuntimeError('zstandard requested but not available')
+        use_zstd = True
+    elif format == 'bz2':
+        use_zstd = False
+    else:  # auto
+        use_zstd = _HAVE_ZSTD
+
+    if use_zstd:
+        # zstandard streaming tar (same behaviour as before)
+        cctx = zstandard.ZstdCompressor(level=level)
+        with open(dest_path, 'wb') as fh_out:
+            with cctx.stream_writer(fh_out) as compressor:
+                with tarfile.open(fileobj=compressor, mode='w|') as tar:
+                    tar.add(src_path, arcname=base)
+    else:
+        # Fallback: create a bzip2-compressed tar archive. tarfile supports
+        # compresslevel argument (1-9) for bz2; clamp level to 1-9.
+        clamped = max(1, min(9, int(level)))
+        with tarfile.open(dest_path, mode='w:bz2', compresslevel=clamped) as tar:
+            tar.add(src_path, arcname=base)
 
     size_mb = os.path.getsize(dest_path) / 1e6
     orig_mb = _dir_size(src_path) / 1e6
@@ -345,10 +385,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help='Free-text equipment description')
     g.add_argument('--compress-level', dest='compress_level', type=int,
                    default=argparse.SUPPRESS,
-                   help='zstd compression level 1-22 (default: 3)')
+                   help='Compression level (zstd 1-22 or bz2 1-9). Default: 3')
+    g.add_argument('--archive-ext', dest='archive_ext', choices=['auto', 'zst', 'bz2'],
+                   default=argparse.SUPPRESS,
+                   help="Archive format to create: 'auto' (prefer zst), 'zst' or 'bz2'")
     g.add_argument('--keep-archive', dest='keep_archive',
                    action='store_true', default=argparse.SUPPRESS,
-                   help='Keep the .tar.zst file after upload')
+                   help='Keep the created archive file after upload')
     g.add_argument('--poll', action='store_true', default=argparse.SUPPRESS,
                    help='Poll for processing status after submission / status check')
 
@@ -375,7 +418,10 @@ def build_parser() -> argparse.ArgumentParser:
                    default=argparse.SUPPRESS)
     s.add_argument('--compress-level', dest='compress_level', type=int,
                    default=argparse.SUPPRESS,
-                   help='zstd compression level 1-22 (default: 3)')
+                   help='Compression level (zstd 1-22 or bz2 1-9). Default: 3')
+    s.add_argument('--archive-ext', dest='archive_ext', choices=['auto', 'zst', 'bz2'],
+                   default=argparse.SUPPRESS,
+                   help="Archive format to create: 'auto' (prefer zst), 'zst' or 'bz2'")
     s.add_argument('--keep-archive', dest='keep_archive',
                    action='store_true', default=argparse.SUPPRESS)
     s.add_argument('--poll', action='store_true', default=argparse.SUPPRESS,
@@ -432,7 +478,8 @@ def main():
         keep_archive = A('keep_archive', False)
 
         if os.path.isdir(src):
-            archive_path = compress_directory_zstd(src, level=compress_level)
+            archive_path = compress_directory(src, level=compress_level,
+                                             format=A('archive_ext', 'auto'))
             created_archive = True
         elif src.lower().endswith('.zst') or _is_archive(src):
             archive_path = src
